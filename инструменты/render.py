@@ -1,0 +1,128 @@
+"""Рендер шотов Blender без Терминала руками: проверочный лист, полный рендер, перерендер куска. Mac и Windows.
+
+  python render.py proverka ПАПКА_РОЛИКА/shots.py [--pct 40] [--samples 12] [--still 0.5]
+        → кадр из середины каждого шота + проверка кадра кодом (KADR …) + ЛИСТ кадров: ПАПКА/кадры/лист.jpg
+          Это смотрит критик ДО полного рендера: 40 % времени уходит на перерендеры, если этого не сделать.
+  python render.py vse ПАПКА_РОЛИКА/shots.py [A1 A2 …] [--samples 24] [--skip A14]  (A14 — шот, который делает Higgsfield)
+        → каждый шот отдельным Blender (по очереди), PNG → ПАПКА/кадры/<шот>/, mp4 → ПАПКА/шоты-mp4/<шот>.mp4, время → render-times.log
+  python render.py kusok ПАПКА_РОЛИКА/shots.py A5 40-55   → перерендер кадров 40–55 шота A5 и пересборка его mp4
+  python render.py blender                                   → где Blender (проверка установки)
+"""
+import glob, os, pathlib, platform, shutil, subprocess, sys, time
+
+HERE = pathlib.Path(__file__).resolve().parent
+WIN = platform.system() == "Windows"
+
+
+def find_blender():
+    b = os.environ.get("BLENDER") or shutil.which("blender")
+    if b: return b
+    cands = ["/Applications/Blender.app/Contents/MacOS/Blender",
+             os.path.expanduser("~/Applications/Blender.app/Contents/MacOS/Blender")]
+    if WIN:
+        for root in (os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("LOCALAPPDATA", "")):
+            cands += sorted(glob.glob(os.path.join(root, "Blender Foundation", "Blender*", "blender.exe")), reverse=True)
+            cands += sorted(glob.glob(os.path.join(root, "Programs", "Blender Foundation", "Blender*", "blender.exe")), reverse=True)
+    for c in cands:
+        if c and os.path.exists(c): return c
+    sys.exit("Blender не найден. Mac: blender.org/download → перетащить в Программы. Windows: winget install -e --id BlenderFoundation.Blender")
+
+
+def find_ffmpeg():
+    f = shutil.which("ffmpeg")
+    if f: return f
+    sk = pathlib.Path.home() / ".claude" / "skills" / "montazh" / ".venv"
+    for c in (sk / "bin" / "ffmpeg", sk / "Scripts" / "ffmpeg.exe", sk / "bin" / "ffmpeg.exe"):
+        if c.exists(): return str(c)
+    return None
+
+
+def blender(shots, *args, log=None):
+    cmd = [find_blender(), "-b", "-noaudio", "-P", str(shots), "--", *args]
+    if log:
+        with open(log, "w", encoding="utf-8") as f:
+            return subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT).returncode
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    for line in r.stdout.splitlines():
+        if line.startswith(("KADR", "STILL", "DONE", "MODEL", "ANCHORS", "CRANE", "Error", "Traceback")) or "Error" in line:
+            print(line)
+    if r.returncode: print(r.stdout[-3000:], r.stderr[-3000:])
+    return r.returncode
+
+
+def sheet(folder, out):
+    """Лист кадров с подписями (Pillow; есть в окружении монтажного движка)."""
+    files = sorted(glob.glob(os.path.join(folder, "*-still.png")), key=lambda p: [int(t) if t.isdigit() else t for t in
+                   __import__("re").split(r"(\d+)", os.path.basename(p))])
+    if not files: print("нет проверочных кадров"); return
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        py = pathlib.Path.home() / ".claude/skills/montazh/.venv" / ("Scripts/python.exe" if WIN else "bin/python")
+        if py.exists() and str(py) != sys.executable:
+            subprocess.run([str(py), __file__, "_sheet", folder, out]); return
+        print("лист не собран: нет Pillow (поставь монтажный движок или pip install pillow). Кадры лежат в", folder); return
+    ims = [Image.open(f).convert("RGB") for f in files]
+    w, h = 360, 640; cols = min(8, len(ims)); rows = (len(ims) + cols - 1) // cols
+    S = Image.new("RGB", (cols * w, rows * (h + 44)), (12, 12, 12)); d = ImageDraw.Draw(S)
+    try: font = ImageFont.truetype("Arial.ttf", 30)
+    except Exception: font = ImageFont.load_default()
+    for i, (im, f) in enumerate(zip(ims, files)):
+        x, y = (i % cols) * w, (i // cols) * (h + 44)
+        S.paste(im.resize((w, h)), (x, y + 44))
+        d.text((x + 10, y + 6), os.path.basename(f).replace("-still.png", ""), fill=(215, 255, 62), font=font)
+    S.save(out, quality=88); print("ЛИСТ", out)
+
+
+def encode(frames_dir, mp4):
+    ff = find_ffmpeg()
+    if not ff: print("нет ffmpeg — mp4 не собран, PNG лежат в", frames_dir); return
+    os.makedirs(os.path.dirname(mp4), exist_ok=True)
+    subprocess.run([ff, "-v", "error", "-y", "-framerate", "30", "-i", os.path.join(frames_dir, "%04d.png"),
+                    "-c:v", "libx264", "-crf", "14", "-preset", "medium", "-pix_fmt", "yuv420p", mp4], check=False)
+    print("MP4", mp4)
+
+
+def opt(a, k, d):
+    return a[a.index(k) + 1] if k in a else d
+
+
+def main():
+    a = sys.argv[1:]
+    if not a: print(__doc__); return
+    cmd = a[0]
+    if cmd == "_sheet": sheet(a[1], a[2]); return
+    if cmd == "blender": print(find_blender()); subprocess.run([find_blender(), "-b", "--version"]); return
+    shots = pathlib.Path(a[1]).resolve(); rolik = shots.parent; kadry = rolik / "кадры"
+    if cmd == "proverka":
+        t = time.time()
+        blender(shots, "--shot", opt(a, "--shot", "all"), "--still", opt(a, "--still", "0.5"),
+                "--pct", opt(a, "--pct", "40"), "--samples", opt(a, "--samples", "12"))
+        sheet(str(kadry), str(kadry / "лист.jpg"))
+        print(f"проверка за {int(time.time() - t)} с")
+    elif cmd == "vse":
+        vals = {opt(a, k, None) for k in ("--samples", "--skip")}
+        names = [x for x in a[2:] if not x.startswith("--") and x not in vals]
+        if not names:
+            r = subprocess.run([find_blender(), "-b", "-noaudio", "-P", str(shots), "--", "--list"], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace")
+            names = next(l for l in r.stdout.splitlines() if l.startswith("SHOTS ")).split()[1:]
+            names = [n for n in names if n not in opt(a, "--skip", "").split(",")]
+        kadry.mkdir(parents=True, exist_ok=True)
+        for n in names:
+            t = time.time()
+            rc = blender(shots, "--shot", n, "--samples", opt(a, "--samples", "24"), log=str(kadry / f"{n}.log"))
+            cnt = len(glob.glob(str(kadry / n / "*.png")))
+            line = f"{time.strftime('%H:%M')} {n} {int(time.time() - t)}s {cnt} кадров{' ОШИБКА — см. кадры/' + n + '.log' if rc else ''}"
+            print(line); open(rolik / "render-times.log", "a", encoding="utf-8").write(line + "\n")
+            encode(str(kadry / n), str(rolik / "шоты-mp4" / f"{n}.mp4"))
+    elif cmd == "kusok":
+        n, fr = a[2], a[3]
+        blender(shots, "--shot", n, "--fr", fr, "--samples", opt(a, "--samples", "24"))
+        encode(str(kadry / n), str(rolik / "шоты-mp4" / f"{n}.mp4"))
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()
