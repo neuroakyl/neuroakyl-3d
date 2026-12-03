@@ -61,7 +61,7 @@ def sheet(folder, out):
         py = pathlib.Path.home() / ".claude/skills/montazh/.venv" / ("Scripts/python.exe" if WIN else "bin/python")
         if py.exists() and str(py) != sys.executable:
             subprocess.run([str(py), __file__, "_sheet", folder, out]); return
-        print("лист не собран: нет Pillow (поставь монтажный движок или pip install pillow). Кадры лежат в", folder); return
+        sheet_blender(files, out); return
     ims = [Image.open(f).convert("RGB") for f in files]
     w, h = 360, 640; cols = min(8, len(ims)); rows = (len(ims) + cols - 1) // cols
     S = Image.new("RGB", (cols * w, rows * (h + 44)), (12, 12, 12)); d = ImageDraw.Draw(S)
@@ -72,6 +72,30 @@ def sheet(folder, out):
         S.paste(im.resize((w, h)), (x, y + 44))
         d.text((x + 10, y + 6), os.path.basename(f).replace("-still.png", ""), fill=(215, 255, 62), font=font)
     S.save(out, quality=88); print("ЛИСТ", out)
+
+
+SHEET_PY = r'''
+import bpy, sys, numpy as np
+a = sys.argv[sys.argv.index("--") + 1:]; out, files = a[0], a[1:]
+w, h = 360, 640; cols = min(8, len(files)); rows = (len(files) + cols - 1) // cols
+S = np.zeros((rows * h, cols * w, 4), dtype=np.float32); S[..., 3] = 1
+for i, f in enumerate(files):
+    im = bpy.data.images.load(f); W, H = im.size
+    px = np.array(im.pixels[:], dtype=np.float32).reshape(H, W, 4)
+    ys = (np.arange(h) * H / h).astype(int); xs = (np.arange(w) * W / w).astype(int)
+    r, c = i // cols, i % cols
+    S[(rows - 1 - r) * h:(rows - r) * h, c * w:(c + 1) * w] = px[ys][:, xs]
+img = bpy.data.images.new("sheet", cols * w, rows * h); img.pixels = S.ravel()
+img.filepath_raw = out; img.file_format = "JPEG"; img.save()
+'''
+
+
+def sheet_blender(files, out):
+    """Лист без Pillow — через сам Blender (подписей нет: шоты идут по порядку слева направо)."""
+    tmp = pathlib.Path(out).with_suffix(".py"); tmp.write_text(SHEET_PY, encoding="utf-8")
+    subprocess.run([find_blender(), "-b", "-noaudio", "-P", str(tmp), "--", out, *files], capture_output=True)
+    tmp.unlink(missing_ok=True)
+    print("ЛИСТ", out, "· порядок:", " ".join(os.path.basename(f).replace("-still.png", "") for f in files))
 
 
 def encode(frames_dir, mp4):
