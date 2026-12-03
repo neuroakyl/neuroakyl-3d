@@ -9,3 +9,4 @@ local.json
 *.blend1
 __pycache__/
 .DS_Store
+render-times.log
