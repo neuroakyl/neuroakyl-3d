@@ -37,7 +37,30 @@ def find_ffmpeg():
     return None
 
 
+class _Ochered:
+    """Один Blender на машину: несколько чатов рендерят по очереди, а не душат ноутбук параллельно (ночная пачка 06.12.2026)."""
+    def __enter__(self):
+        self.f = None
+        if WIN: return self
+        import fcntl, tempfile
+        self.f = open(os.path.join(tempfile.gettempdir(), "3d-roliki-render.lock"), "w")
+        try:
+            fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("ОЧЕРЕДЬ: Blender занят другим рендером, жду…", flush=True)
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        if self.f: self.f.close()
+
+
 def blender(shots, *args, log=None):
+    with _Ochered():
+        return _blender(shots, *args, log=log)
+
+
+def _blender(shots, *args, log=None):
     cmd = [find_blender(), "-b", "-noaudio", "-P", str(shots), "--", *args]
     if log:
         with open(log, "w", encoding="utf-8") as f:
