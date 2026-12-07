@@ -466,15 +466,33 @@ def new_cam(lens=24, fstop=None, focus_dist=None, focus_obj=None):
     return o
 
 
+PAN_MAX = 3.0      # градусов поворота камеры за кадр: больше — кадр смазывается в кашу (правка автора, ролик 109)
+
+
 def bake_cam(cam, N, pos_fn, tgt_fn, shake=None):
-    """Камера по функциям pos_fn(u), tgt_fn(u), u=0..1 — ключ на каждый кадр (плавно, без рывков)."""
+    """Камера по функциям pos_fn(u), tgt_fn(u), u=0..1 — ключ на каждый кадр (плавно, без рывков).
+    Углы держим непрерывными: одна и та же ориентация записывается разными тройками углов, и to_euler() может
+    перескочить с одной на другую (120°,0°,150° → 300°,−180°,−30°). Между кадрами размытие движения проходит через полный
+    кувырок — весь кадр в кашу на 1–2 кадра (ролик 109, 26-я секунда).
+    Печатает PAN: наибольший поворот за кадр; больше PAN_MAX — ⚠, шот переделать (камеру отнести от трассы предмета)."""
+    prev_e = None; prev_d = None; worst = (0.0, 1)
     for f in range(1, N + 1):
         u = (f - 1) / max(1, N - 1)
         p = Vector(pos_fn(u)); t = Vector(tgt_fn(u))
         if shake: p = p + shake(f); t = t + shake(f) * 0.6
-        look(cam, p, t)
+        cam.location = p
+        q = (t - p).to_track_quat('-Z', 'Y')
+        e = q.to_euler('XYZ', prev_e) if prev_e is not None else q.to_euler('XYZ')   # ближайшая запись углов к прошлому кадру
+        cam.rotation_euler = e; prev_e = e.copy()
+        d = (t - p).normalized()
+        if prev_d is not None:
+            a = math.degrees(prev_d.angle(d, 0.0))
+            if a > worst[0]: worst = (a, f)
+        prev_d = d
         cam.keyframe_insert("location", frame=f); cam.keyframe_insert("rotation_euler", frame=f)
     linear(cam)
+    print(f"PAN {cam.name}: до {worst[0]:.1f}°/кадр (кадр {worst[1]})"
+          + (f"  ⚠ РЫВОК КАМЕРЫ: больше {PAN_MAX}°/кадр — смаз, предмет вылетит из кадра. Отнеси камеру от трассы или замедли" if worst[0] > PAN_MAX else "  ок"))
 
 
 def orbit(center, r, a0, a1, z0, z1):
@@ -509,6 +527,43 @@ def linear(o):
         if ad and ad.action:
             for fc in _fcurves(ad.action):
                 for k in fc.keyframe_points: k.interpolation = 'LINEAR'
+
+
+def euler_bez_skachkov(sc, porog=60.0):
+    """Страховка перед рендером: у камер и объектов без родителя ищет скачок записи углов между соседними кадрами
+    (сам поворот маленький, а тройка углов прыгнула — см. bake_cam) и переписывает ключи на ближайшую запись.
+    Колёса и винты (дети, быстро крутятся по делу) не трогает. Возвращает число исправленных скачков."""
+    from mathutils import Euler
+    total = 0
+    for ob in sc.objects:
+        ad = getattr(ob, "animation_data", None)
+        if not (ad and ad.action) or ob.rotation_mode != 'XYZ': continue
+        if ob.type != 'CAMERA' and ob.parent is not None: continue
+        fcs = sorted([fc for fc in _fcurves(ad.action) if fc.data_path == "rotation_euler"], key=lambda fc: fc.array_index)
+        if len(fcs) != 3: continue
+        frames = sorted({int(round(k.co.x)) for fc in fcs for k in fc.keyframe_points})
+        prev = None; bad = []
+        new = {}
+        for f in frames:
+            e = Euler([fc.evaluate(f) for fc in fcs], 'XYZ')
+            if prev is not None:
+                turn = math.degrees(prev.to_quaternion().rotation_difference(e.to_quaternion()).angle)
+                jump = max(abs(math.degrees(a - b)) for a, b in zip(e, prev))
+                if jump > porog and turn < porog / 2:
+                    bad.append(f)
+                e = e.to_quaternion().to_euler('XYZ', prev)
+            new[f] = e; prev = e
+        if bad:
+            for i, fc in enumerate(fcs):
+                for k in fc.keyframe_points:
+                    f = int(round(k.co.x))
+                    if f in new:
+                        d = new[f][i] - k.co.y
+                        k.co.y += d; k.handle_left.y += d; k.handle_right.y += d
+                fc.update()
+            total += len(bad)
+            print(f"EULER {ob.name}: скачок записи углов на кадрах {bad[:6]} — исправлено (иначе размытие движения дало бы кашу)")
+    return total
 
 
 def keyed(o, attr, pairs, interp=None):
@@ -698,6 +753,7 @@ def run(SHOTS, BUILDERS, out_dir, handle=8, anchors_dir=None):
         t0, t1 = SHOTS[n]
         N = round((t1 - t0) * FPS) + handle
         sc = BUILDERS[n](N)
+        euler_bez_skachkov(sc)
         sc.frame_start, sc.frame_end = (rng if rng else (1, N))
         sc.render.resolution_percentage = pct
         if samples: sc.eevee.taa_render_samples = samples
